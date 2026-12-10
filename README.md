@@ -51,28 +51,40 @@ A day-to-day pool that turns your lumpy A and B payments into a steady daily amo
 
 The pool is separate from everything else: it doesn't change your cash in hand, budget, categories or stats.
 
-## Logging from SCB slips
+## Logging from bank slips
 
-Payments and transfers made in SCB EASY produce a slip image. Instead of typing those in:
+Bank and wallet apps make a slip image for each payment or transfer. Instead of typing those in, scan the slips.
+It reads **SCB, Kasikorn (K PLUS and MAKE), Bangkok Bank and TrueMoney** slips, and other Thai banks' slips as far as their text
+allows, in Thai or English.
 
-1. Tap **+**, then **Add from SCB slips…**, and pick one or more slips from your gallery.
+1. Tap **+**, then **Add from bank slips…**, and pick as many slips as you like from your gallery.
    On Android you can also select slips in the gallery and **Share** them to Pocket Budget (once it's installed to the home screen).
-2. The app reads each slip on your phone: the amount, the date, and your NOTE from the slip. Nothing is uploaded.
-   The first time, it downloads the slip reader (about 7 MB); after that it works offline.
-3. A list shows each slip. Fix anything that was misread (small notes are sometimes off by a letter), pick categories, and tap **Log**.
+2. The slips are read one at a time **on your phone**; nothing is uploaded. Each one gets a card as soon as it's read, so you can
+   check finished ones (or add more) while the rest are read. The first scan downloads the slip reader (about 8 MB) and
+   takes a few seconds; after that it works offline, at about 2 seconds a slip.
+3. Each card shows the bank, how duplicates were checked, and the amount, date, note and category to check. Fix anything
+   that was misread, then tap **Save N slips · ฿total**. Saved slips leave the list; any that can't be saved stay with the reason.
    Tap **Undo** in the message afterwards to take them all back out.
 
-- **Categories:** a slip whose note contains a keyword goes straight into that keyword's category. The starting keywords are
-  Grocery, Bus, MRT, Bike, Taxi and Food; change them, add more and try out notes in **Settings → Slip keywords**.
-  When you pick a category yourself, you can tick **Always put "…" in …** to add a keyword for next time.
-- **Already logged:** each slip's reference is remembered (from its QR code), so the same slip can't be logged twice.
+How it reads a slip:
+- **The QR code** (most bank slips have a small "verify" QR) gives the bank and a unique reference, and on many banks the exact date.
+  It never holds the amount.
+- **The printed text** gives the amount, date and memo. Each is found by the label next to it in Thai or English
+  ("จำนวนเงิน", "Amount", "บันทึกช่วยจำ", "Note"…), so it doesn't depend on one bank's layout. Thai dates in the Buddhist year
+  (2568, or just 68) are converted. Fees and remaining balances are never taken as the amount.
+- If the amount or date can't be read, the card says so; a missing date is filled with today's date for you to check.
+- HEIF photos (Samsung "High efficiency pictures", some iPhone photos) can't be opened by the browser: take a screenshot of the slip instead.
+
+- **Already added:** each slip's QR reference (or, without a QR, a cleanly printed transaction ID) is remembered, so the same slip
+  starts unticked if it was saved before or appears twice in one batch. A slip with neither can't be checked, and its card says so.
+- **Categories:** a slip whose memo contains a keyword goes straight into that keyword's category; if the memo matches none, words
+  printed on the slip are checked too (e.g. 7-ELEVEN). The starting keywords are Grocery, Bus, MRT, Bike, Taxi and Food; change
+  them, add more and try out notes in **Settings → Slip keywords**. When you pick a category yourself, you can tick
+  **Always put "…" in …** to add a keyword for next time. A card warns when a slip would take its category over budget,
+  counting the slips above it in the list.
 - **Not spending:** set a keyword to **Don't log** for slips that aren't spending, like TrueMoney top-ups (you log the TrueMoney
-  spending itself) or moving money to your own savings. Those slips arrive unticked; you can still tick one to log it.
-- **Money sent to you:** the app learns your account from your slips; slips of money sent *to* you are left out. If one of your
-  own slips is ever left out this way (for example a second SCB account), tap **It's my account** on it.
-- Slips can be the saved slip, a screenshot of it, a copy forwarded through LINE, or cropped; anything that isn't an SCB slip
-  arrives unticked with the reason.
-- Debit card, scanned-QR and TrueMoney payments don't make slips, so keep adding those with **+** as before.
+  spending itself) or moving money to your own savings. Those slips start unticked; you can still tick one to save it.
+- Debit card and some wallet payments don't make slips, so keep adding those with **+** as before.
 
 ## Hosting it (GitHub Pages)
 
@@ -107,7 +119,7 @@ Everything lives on the device, so there's no automatic syncing between phone an
 
 Push or upload the changed files to `main`; GitHub Pages republishes them. Your data on the device is not touched.
 
-Whenever you change any file, also bump `VERSION` in `sw.js` (for example from `pocket-budget-v10` to `pocket-budget-v11`) so devices pick up the new version.
+Whenever you change any file, also bump `VERSION` in `sw.js` (for example from `pocket-budget-v11` to `pocket-budget-v12`) so devices pick up the new version.
 When you're online the app always loads the newest version, so the update shows the next time you open it.
 If a home-screen app was only in the background, close it fully first. Settings shows which version is running.
 
@@ -118,5 +130,8 @@ If a home-screen app was only in the background, close it fully first. Settings 
 | `index.html` | The whole app: styles, markup and script |
 | `sw.js` | Service worker that caches the app so it works offline |
 | `manifest.webmanifest` | Name, colours and icons used when it's installed to a home screen, and the Share target for slips |
-| `vendor/` | The slip reader (tesseract.js and jsQR); see `vendor/README.md` |
+| `slip-logic.js` | How a slip's QR code and printed text are turned into a bank, amount, date and memo (no images involved) |
+| `vendor/` | The slip reader (tesseract.js with Thai and English, and jsQR); see `vendor/README.md` |
+| `scripts/copy-ocr-assets.mjs` | Copies a new version of the slip reader into `vendor/` |
+| `tests/` | Tests for `slip-logic.js`: `node --test tests/slip-logic.test.mjs` |
 | `icon*.png`, `icon.svg` | App icons |
