@@ -179,7 +179,7 @@ main.wrap { padding-block: 14px 100px; display: flex; flex-direction: column; ga
 .btn-sm { min-height: 36px; padding: 0 12px; font-size: .88rem; }
 .btn-block { width: 100%; }
 label.field { display: flex; flex-direction: column; gap: 5px; font-size: .85rem; font-weight: 550; color: var(--muted); min-width: 0; }
-input, select { font: inherit; color: var(--ink); background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px; min-height: 44px; padding: 9px 11px; width: 100%; min-width: 0; }
+input, select { font: inherit; font-size: 16px; color: var(--ink); background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px; min-height: 44px; padding: 9px 11px; width: 100%; min-width: 0; }
 input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .seg { display: flex; gap: 2px; padding: 3px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--line); }
@@ -199,7 +199,11 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
 .slip-row { padding: 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-2); }
 .slip-row.off { opacity: .6; }
 .slip-thumb { width: 64px; border-radius: 6px; border: 1px solid var(--line); flex: none; }
-.slip-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 8px; }
+/* the picker's input stays in the page (not display:none), so iOS doesn't ignore taps on its label */
+.file-btn { position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.file-input { position: absolute; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; }
+.slip-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }  /* amount and date side by side when there's room */
+.slip-thumb.none { height: 96px; background: var(--track); }
 
 /* Plan editor */
 .plan-cat { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line); }
@@ -288,6 +292,7 @@ dialog::backdrop { background: var(--scrim); }
 <input type="file" id="importFile" accept="application/json,.json" hidden>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+<script src="slip-logic.js"></script>
 <script>
 'use strict';
 /* =================================================================== helpers */
@@ -446,14 +451,14 @@ const V2_PLAN = {
 function freshData() {
   return {
     v: 3,
-    settings: { currency: 'USD', theme: 'system', setupDone: false, lastBackup: 0 },
+    settings: { currency: 'USD', theme: 'system', setupDone: false, lastBackup: 0, budgetAuto: 1 },
     // A on the 1st of each month, B every 7 days from `start`; the running balance counts from `since`, with `opening` in hand that morning
     cash: { A: 0, B: 0, start: null, since: null, opening: 0 },
     plans: {},  // 'YYYY-MM' -> plan; a month without one uses the latest earlier plan
     paid: {},   // 'YYYY-MM' -> { fixedId: true }
     tx: {},     // 'YYYY-MM' -> [{ id, date, note, cat, amount, zero?, created }]
     pool: { start: null, rates: [] },  // spending pool: start payday, and the A/B amounts from each date on
-    slips: { rules: null, me: [], refs: {} },  // slip import: keyword rules, your accounts' last digits, slip ref -> entry id
+    slips: { rules: null, refs: {} },  // slip scanner: keyword rules, and saved slips (duplicate key -> entry id)
   };
 }
 // Fills in missing fields and upgrades older saves. Returns null if `d` isn't Pocket Budget data.
@@ -465,13 +470,22 @@ function normalize(d) {
   out.plans = d.plans || {}; out.paid = d.paid || {}; out.tx = d.tx || {};
   if (d.pool) Object.assign(out.pool, d.pool);
   if (d.slips) Object.assign(out.slips, d.slips);
-  if (!Array.isArray(out.slips.me)) out.slips.me = out.slips.me ? [out.slips.me] : [];
+  delete out.slips.me;  // the SCB-only scanner's list of your accounts
+  // The SCB-only scanner keyed saved slips by their reference alone; they were all SCB (bank code 014)
+  out.slips.refs = Object.fromEntries(Object.entries(out.slips.refs || {}).map(([k, v]) => [k.includes(':') ? k : `014:${k}`, v]));
   if (d.v === 3) Object.assign(out.cash, d.cash);
   else {
     // v2 had B = (X - A) / 4 and cash that started from zero each month
     const c = d.cash || {};
     if (c.A !== null && c.A !== undefined && c.start) out.cash = { A: c.A, B: Math.round((c.X - c.A) / 4), start: c.start, since: `${c.start.slice(0, 7)}-01`, opening: 0 };
     if (!Object.keys(out.plans).length && (out.settings.setupDone || Object.keys(out.tx).length)) out.plans[Object.keys(out.tx).sort()[0] || thisMonth()] = clone(V2_PLAN);
+  }
+  // Once, for saves from before the budget could be automatic: switch the plan in use now to working it out from
+  // A and B, if they're set. Earlier plans keep their typed amounts; Edit plan can switch back to "Set my own".
+  if (!(d.settings && d.settings.budgetAuto)) {
+    const k = Object.keys(out.plans).filter((x) => x <= thisMonth()).sort().pop();
+    if (k && (out.cash.A || out.cash.B)) out.plans[k] = { ...out.plans[k], auto: true };
+    out.settings.budgetAuto = 1;
   }
   return out;
 }
@@ -500,7 +514,11 @@ function catInfo(id, m) {
 }
 const txOf = (m) => D.tx[m] || [];
 const sum = (list) => list.reduce((a, t) => a + (t.amount || 0), 0);
-const dailyTarget = (m) => Math.round(planFor(m).variable / daysIn(m));
+// The month's spending budget: worked out from your payments (A + B × days in the month ÷ 7, the same daily rate as
+// the spending pool) when the plan is set to Automatic, otherwise the amount you typed in
+const autoBudget = (m) => Math.round((D.cash.A || 0) + (D.cash.B || 0) * daysIn(m) / 7);
+const budgetOf = (m, p = planFor(m)) => (p.auto ? autoBudget(m) : p.variable);
+const dailyTarget = (m) => Math.round(budgetOf(m) / daysIn(m));
 const fixedTotal = (p) => p.fixed.reduce((a, f) => a + f.amount, 0);
 const catsTotal = (p) => p.cats.reduce((a, c) => a + c.budget, 0);
 
@@ -654,10 +672,12 @@ function poolSettings() {
   return out;
 }
 
-/* =================================================================== slip import (SCB)
-   Self-contained: reads SCB payment/transfer slip images on the device (text with tesseract.js, the QR code with
-   jsQR, both in vendor/), lets you check them in a list, then adds them as ordinary entries. It keeps its own
-   settings in D.slips (keyword rules, your account, which slips were logged); nothing else depends on it. */
+/* =================================================================== slip scanner
+   Self-contained: reads bank and wallet slips on the device (SCB, Kasikorn, Bangkok Bank, TrueMoney, and other Thai
+   banks as far as the text allows), lets you check and correct each one, then saves the ticked ones as ordinary
+   entries. The QR code (jsQR) gives the bank and a duplicate key; the printed text (tesseract.js, Thai + English,
+   served from vendor/) gives the amount, date and memo, found by their labels in slip-logic.js. It keeps its own
+   settings in D.slips (keyword rules, and the saved slips: duplicate key -> entry id); nothing else depends on it. */
 
 // Keyword rules, made from your categories the first time they're needed
 function slipRules() {
@@ -681,254 +701,317 @@ function editDistance(a, b) {
 }
 // The first rule whose keyword appears in `text` and whose category exists in `month`. Capitals, spaces and dashes
 // don't matter ("7-11" matches "7 11"). Short keywords (3 letters or fewer) must be a whole word, so "bus" doesn't
-// match "business". Longer ones may be one letter off (small slip notes are sometimes misread) or plural ("groceries").
-function slipMatch(text, month) {
+// match "business". Unless `exact`, longer ones may be one letter off (OCR misreads) or plural ("groceries").
+function slipMatch(text, month, exact) {
   const cats = planFor(month).cats, all = slipNorm(text), words = String(text || '').toLowerCase().split(/[^a-z0-9฀-๿]+/).filter(Boolean);
   if (!all) return null;
   return slipRules().find((r) => {
     const k = slipNorm(r.kw);
     if (!k || (r.cat !== 'skip' && !cats.some((c) => c.id === r.cat))) return false;
     if (words.includes(k) || (/[^a-z0-9฀-๿]/i.test(r.kw.trim()) && all.includes(k))) return true;
-    return k.length >= 4 && (all.includes(k) || words.some((w) => (Math.abs(w.length - k.length) <= 1 && editDistance(w, k) <= 1) || (k.length >= 5 && w.startsWith(k.slice(0, -1)))));
+    if (k.length < 4) return false;
+    return all.includes(k) || (!exact && words.some((w) => (Math.abs(w.length - k.length) <= 1 && editDistance(w, k) <= 1) || (k.length >= 5 && w.startsWith(k.slice(0, -1)))));
   }) || null;
 }
 
-// The slip's QR holds tag/length/value fields; the transaction reference is sub-field 02 of field 00
-function slipQrRef(s) {
-  const tlv = (str) => { const o = {}; for (let i = 0; i + 4 <= str.length;) { const n = Number(str.slice(i + 2, i + 4)); o[str.slice(i, i + 2)] = str.slice(i + 4, i + 4 + n); i += 4 + n; } return o; };
-  return (s && tlv(tlv(s)['00'] || '')['02']) || null;
-}
-const SLIP_MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
-// Picks the fields out of a slip's text. `qr` is the QR code's text; `note` and `amount` are found by position
-// in slipRead when it can, and otherwise taken from the text here.
-function parseSlip(text, qr, note, amount) {
-  const out = { kind: null, date: null, time: null, amount: null, ref: slipQrRef(qr), from: null, to: '', note: '' };
-  const k = text.match(/Successful\s+(payment|transfer)/i);
-  if (k) out.kind = k[1].toLowerCase();
-  else if (out.ref) out.kind = 'slip';  // the heading was cropped off, but the QR code shows it's an SCB slip
-  const d = text.match(/(\d{1,2})\s*([A-Za-z]{3})[a-z]*\.?\s*(\d{4})\s*[-–]\s*(\d{1,2})[:.](\d{2})/);
-  if (d && SLIP_MONTHS[d[2].toLowerCase()]) { out.date = `${d[3]}-${pad(SLIP_MONTHS[d[2].toLowerCase()])}-${pad(Number(d[1]))}`; out.time = `${pad(Number(d[4]))}:${d[5]}`; }
-  const a = !amount && (text.match(/AMOUNT[^\d\n]*([\d,]+\.\d{2})/i) || text.match(/AMOUNT[^\n]*\n[^\d\n]*([\d,]+\.\d{2})/i));
-  out.amount = amount || (a ? parseAmount(a[1]) : null);
-  if (!out.ref) { const r = text.match(/Ref\s*ID\s*:?\s*([A-Za-z0-9 ]{10,})/i); if (r) out.ref = r[1].replace(/\s/g, ''); }
-  // the reference starts with the date, which helps when the printed date couldn't be read
-  const rd = out.ref && out.ref.match(/^(20\d\d)(\d\d)(\d\d)/);
-  if (!out.date && rd && Number(rd[2]) >= 1 && Number(rd[2]) <= 12 && Number(rd[3]) >= 1 && Number(rd[3]) <= 31) out.date = `${rd[1]}-${rd[2]}-${rd[3]}`;
-  // the first masked account is the sender's: the last 3 digits before the dash, and the check digit
-  const f = text.match(/x{3}\s*-\s*x{3}[^\d\n]{0,2}(\d{3,6})\s*-\s*(\d)\b/i);
-  if (f) out.from = `${f[1].slice(-3)}-${f[2]}`;
-  const to = text.match(/^\s*(?:TO|T0|10)\b[^A-Za-z0-9\n]*([^\n]*)/m);
-  if (to) out.to = to[1].trim().slice(0, 60);
-  if (note === undefined) note = (text.split(/\bNOTE\b[^\n]*\n/i)[1] || '').split(/For recipient/i)[0];
-  out.note = String(note || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-  return out;
-}
-
-let slipWorker = null;
+/* ---------- reading one slip */
 function loadScript(src) {
   return new Promise((ok, fail) => document.head.append(h('script', { src, onload: ok, onerror: () => fail(new Error('Could not load ' + src)) })));
 }
-async function slipReader() {
-  if (!window.Tesseract) await loadScript('vendor/tesseract/tesseract.min.js');
-  if (!window.jsQR) await loadScript('vendor/jsqr/jsQR.js');
-  if (!slipWorker) {
+// The OCR engine runs inside the browser from this app's own vendor/ folder, so slip images never leave the device.
+// The worker is created once and reused; if creating it fails it's cleared, so the next scan retries.
+let slipWorker = null;
+function slipOcr() {
+  slipWorker ??= (async () => {
+    if (!window.Tesseract) await loadScript('vendor/tesseract/tesseract.min.js');
     const at = (p) => new URL(p, location.href).href;
-    // cacheMethod 'none': the service worker's vendor cache already keeps the language file offline, and is replaced
-    // when vendor/ changes; tesseract's own cache would keep a second copy under a fixed name and never update it
-    slipWorker = await Tesseract.createWorker('eng', 1, { workerPath: at('vendor/tesseract/worker.min.js'), corePath: at('vendor/tesseract/core'), langPath: at('vendor/tesseract/lang'), gzip: true, cacheMethod: 'none' });
-  }
+    // cacheMethod 'none': the service worker's vendor cache keeps the models offline and is replaced when vendor/
+    // changes; tesseract's own cache would keep second copies under fixed names that never update
+    return Tesseract.createWorker(['tha', 'eng'], 1, { workerPath: at('vendor/tesseract/worker.min.js'), corePath: at('vendor/tesseract/core'), langPath: at('vendor/tesseract/lang'), gzip: true, cacheMethod: 'none' });
+  })().catch((err) => { slipWorker = null; throw err; });
   return slipWorker;
 }
-// The slip without the dark borders around it (status and navigation bars in screenshots, black edges), as [x, y, w, h]
-function slipBounds(img) {
-  const w = 120, ht = Math.max(1, Math.round(img.height * w / img.width));
-  const c = document.createElement('canvas'); c.width = w; c.height = ht;
-  const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(img, 0, 0, w, ht);
-  const p = x.getImageData(0, 0, w, ht).data, lum = (i) => 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2];
-  const dark = (n, at) => { let s = 0; for (let i = 0; i < n; i++) s += lum(at(i)); return s / n < 70; };
-  let top = 0, bot = ht - 1, left = 0, right = w - 1;
-  while (top < bot && dark(w, (i) => (top * w + i) * 4)) top++;
-  while (bot > top && dark(w, (i) => (bot * w + i) * 4)) bot--;
-  while (left < right && dark(bot - top + 1, (i) => ((top + i) * w + left) * 4)) left++;
-  while (right > left && dark(bot - top + 1, (i) => ((top + i) * w + right) * 4)) right--;
-  if (right - left < w * 0.3 || bot - top < ht * 0.3) return [0, 0, img.width, img.height];  // a dark picture: keep it all
-  const k = img.width / w;
-  return [Math.floor(left * k), Math.floor(top * k), Math.min(img.width, Math.ceil((right - left + 1) * k)), Math.min(img.height, Math.ceil((bot - top + 1) * k))];
+async function slipText(canvas) {
+  const { data } = await (await slipOcr()).recognize(canvas);
+  return data.text;
 }
-// Reads one slip image: the QR code, the whole text, then the note area again at a readable size
-async function slipRead(file) {
-  const worker = await slipReader();
-  const img = await createImageBitmap(file);
-  const box = slipBounds(img);
-  const draw = (scale, [sx, sy, sw, sh] = box) => {
-    const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(sw * scale)); c.height = Math.max(1, Math.round(sh * scale));
-    const x = c.getContext('2d', { willReadFrequently: true });
-    x.filter = 'grayscale(1)'; x.drawImage(img, sx, sy, sw, sh, 0, 0, c.width, c.height);  // no contrast boost: it turns the faint watermark behind notes into letters
-    return c;
-  };
-  let qr = null;
-  for (const scale of [1, 2]) {
-    const c = draw(scale), px = c.getContext('2d').getImageData(0, 0, c.width, c.height);
-    const q = jsQR(px.data, px.width, px.height);
-    if (q) { qr = q.data; break; }
-  }
-  // small images (forwarded through chat apps) are enlarged, big ones read as they are
-  const scale = Math.min(4, Math.max(1, 1400 / box[2]));
-  const full = await worker.recognize(draw(scale), {}, { text: true, blocks: true });
-  // word positions in the original image
-  const words = (full.data.words || []).map((w) => ({ text: w.text, x0: box[0] + w.bbox.x0 / scale, x1: box[0] + w.bbox.x1 / scale, y0: box[1] + w.bbox.y0 / scale, y1: box[1] + w.bbox.y1 / scale }));
-  // the amount is the number on the same line as the word AMOUNT
-  let amount = null;
-  const amtLabel = words.find((w) => /^AMOUNT$/i.test(w.text));
-  if (amtLabel) {
-    const mid = (amtLabel.y0 + amtLabel.y1) / 2, hgt = amtLabel.y1 - amtLabel.y0;
-    const n = words.find((w) => /^[\d,]+\.\d{2}$/.test(w.text) && w.x0 > amtLabel.x1 && Math.abs((w.y0 + w.y1) / 2 - mid) < hgt);
-    if (n) amount = parseAmount(n.text);
-  }
-  // the note sits under its label, left-aligned; read just that area, enlarged so its letters are about 40px tall
-  let note;
-  const label = words.find((w) => /^NOTE$/i.test(w.text));
-  if (label) {
-    const end = words.find((w) => w.y0 > label.y1 && /^(For|recipient)/i.test(w.text));
-    const lh = label.y1 - label.y0, x0 = Math.max(box[0], label.x0 - lh), x1 = box[0] + box[2] - (label.x0 - box[0]);
-    const y0 = label.y1 + 2, y1 = end ? end.y0 - 4 : y0 + lh * 4;
-    if (y1 - y0 > lh * 0.6 && x1 - x0 > lh) {
-      note = (await worker.recognize(draw(Math.min(4, Math.max(1, 40 / lh)), [x0, y0, x1 - x0, y1 - y0]))).data.text;
-    }
-  }
-  img.close();
-  return parseSlip(full.data.text, qr, note, amount);
+// Small screenshots read much better when enlarged; huge photos are shrunk to keep it fast.
+const SLIP_WIDTH = 1200, SLIP_RETRY_WIDTHS = [1600, 900, 2000];
+function slipCanvas(image, width) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = Math.round((image.height * width) / image.width);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas;
 }
-const slipLogged = (ref) => { const id = ref && D.slips.refs[ref]; return !!id && Object.values(D.tx).some((l) => l.some((t) => t.id === id)); };
-
-// Reads the chosen images and opens the list to check them
-async function slipImport(files) {
-  files = [...files].filter((f) => f && f.type.startsWith('image/'));
-  if (!files.length) return;
-  for (const d of document.querySelectorAll('dialog[open]')) d.close();
-  const body = $('#slipBody'), status = h('p', { class: 'small muted' });
-  body.replaceChildren(h('div', { class: 'grab' }), h('h2', null, 'Reading slips'), status,
-    h('p', { class: 'tiny muted' }, 'The first time, the slip reader is downloaded (about 7 MB). After that it works offline. Nothing leaves your phone.'));
-  $('#slipSheet').showModal();
-  const rows = [];
+function slipQr(canvas) {
+  const px = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+  const q = jsQR(px.data, px.width, px.height);
+  return q ? q.data : null;
+}
+// A message for problems with the image itself (as opposed to the reader not loading)
+const slipFail = (message) => Object.assign(new Error(message), { forUser: true });
+// Reads one slip: { amount (baht), date, memo, text, bank, dedupeKey }. Any field can be null when it couldn't be read.
+async function readSlip(file, today) {
+  if (!window.jsQR) await loadScript('vendor/jsqr/jsQR.js');
+  // 'from-image' turns camera photos the right way up (iPhone photos are stored rotated)
+  let image;
   try {
-    for (const [i, file] of files.entries()) {
-      status.textContent = `Reading slip ${i + 1} of ${files.length}…`;
-      let r;
-      try { r = await slipRead(file); } catch (e) { if (!window.Tesseract || !slipWorker) throw e; r = null; }
-      rows.push({ file, thumb: URL.createObjectURL(file), read: r });
-    }
+    image = await createImageBitmap(file, { imageOrientation: 'from-image' });
   } catch {
-    body.replaceChildren(h('div', { class: 'grab' }), h('h2', null, 'Couldn’t load the slip reader'),
-      h('p', { class: 'small muted' }, 'It needs an internet connection the first time. Try again when you’re online.'),
-      h('button', { class: 'btn btn-block', type: 'button', onclick: () => $('#slipSheet').close() }, 'Close'));
-    return;
+    const heif = /hei[cf]/i.test(file.type) || /\.hei[cf]$/i.test(file.name || '');
+    throw slipFail(heif
+      ? 'This photo is in HEIF format, which the browser cannot open. Take a screenshot of the slip instead, or turn off "High efficiency pictures" in the camera settings.'
+      : 'This file could not be opened as an image.');
   }
-  slipReview(rows);
+  const scaled = slipCanvas(image, image.width >= 1000 && image.width <= 1600 ? image.width : SLIP_WIDTH);
+  // Step 1: the QR code gives the bank and a unique reference (never the amount)
+  const qrText = slipQr(scaled) ?? slipQr(slipCanvas(image, image.width));
+  const qr = qrText ? SlipLogic.parseSlipQr(qrText, today) : null;
+  // Step 2: OCR reads the printed text for the amount, date and memo
+  let text = await slipText(scaled);
+  const fields = SlipLogic.parseSlipText(text, today);
+  // If something is still missing, try other sizes: OCR can succeed at one size and fail at another
+  for (const width of SLIP_RETRY_WIDTHS) {
+    if (fields.amount !== null && (fields.date !== null || qr?.dateHint)) break;
+    if (width === scaled.width) continue;
+    const retryText = await slipText(slipCanvas(image, width));
+    const retry = SlipLogic.parseSlipText(retryText, today);
+    fields.amount ??= retry.amount;
+    fields.date ??= retry.date;
+    fields.reference ??= retry.reference;
+    fields.memo ??= retry.memo;
+    text += '\n' + retryText;
+  }
+  image.close();
+  return {
+    amount: fields.amount,
+    // the date inside the QR is exact, so it wins over the OCR reading
+    date: qr?.dateHint ?? fields.date,
+    memo: fields.memo,
+    text,
+    bank: qr?.bank ?? SlipLogic.bankFromText(text),
+    // no QR (TrueMoney payments, cropped slips): fall back to the printed transaction id
+    dedupeKey: qr?.dedupeKey ?? (fields.reference ? `TXT:${fields.reference}` : null),
+  };
 }
 
-// The list to check: one row per slip, ticked unless it can't or shouldn't be logged
-function slipReview(rows) {
-  const refs = new Set();
-  for (const row of rows) {
-    const r = row.read || {};
-    row.date = r.date || ''; row.amount = r.amount ? centsIn(r.amount) : ''; row.ref = r.ref || null; row.to = r.to || '';
-    row.note = r.note || (r.kind ? `SCB ${r.kind}` : '');
-    row.remember = false;
-    slipRematch(row, true);
-    row.unread = !row.read || (!r.amount && !r.date);
-    row.notScb = !row.unread && !r.kind;
-    row.dup = !!row.ref && (slipLogged(row.ref) || refs.has(row.ref));
-    if (row.ref) refs.add(row.ref);
-    row.on = !row.unread && !row.notScb && !!(r.amount && r.date) && !slipBlocked(row) && !row.skipBy;
+/* ---------- the scan screen */
+// items: { id, file, thumb, status: queued | reading | done | error, ... }; batch/done count the current reading run
+const scan = { items: [], running: false, batch: 0, done: 0, ui: null };
+const slipSaved = (key) => { const id = key && D.slips.refs[key]; return !!id && Object.values(D.tx).some((l) => l.some((t) => t.id === id)); };
+const slipReading = () => scan.items.some((i) => i.status === 'queued' || i.status === 'reading');
+const slipMonth = (item) => (isDate(item.date) ? item.date : todayStr()).slice(0, 7);
+
+// A button that opens the photo picker. The file input stays in the page, hidden visually but not with display:none
+// or [hidden], because iOS can ignore taps on the label of a hidden input. Its value is reset so the same files can
+// be picked again.
+function slipFileButton(label, cls) {
+  const input = h('input', { type: 'file', accept: 'image/*', multiple: true, class: 'file-input', tabindex: '-1', onchange: () => { const files = [...input.files]; input.value = ''; slipAdd(files); } });
+  return h('label', { class: 'btn file-btn ' + (cls || '') }, label, input);
+}
+// Adds slips to the list and reads them one at a time (the reader handles one image at a time)
+function slipAdd(files) {
+  files = [...files].filter((f) => f && f.size && (f.type.startsWith('image/') || /\.(hei[cf]|jpe?g|png|webp)$/i.test(f.name || '')));
+  if (!files.length) return;
+  for (const d of document.querySelectorAll('dialog[open]')) if (d.id !== 'slipSheet') d.close();
+  if (!slipReading()) { scan.batch = 0; scan.done = 0; }
+  for (const file of files) scan.items.push({ id: uid('s'), file, thumb: URL.createObjectURL(file), status: 'queued' });
+  scan.batch += files.length;
+  if (!$('#slipSheet').open) { slipFrame(); $('#slipSheet').showModal(); } else for (const item of scan.items) if (!item.node) slipShow(item);
+  slipSummary();
+  slipRun();
+}
+async function slipRun() {
+  if (scan.running) return;
+  scan.running = true;
+  let item;
+  while ((item = scan.items.find((i) => i.status === 'queued'))) {
+    item.status = 'reading';
+    slipShow(item); slipSummary();
+    try {
+      slipFill(item, await readSlip(item.file, todayStr()));
+    } catch (e) {
+      Object.assign(item, { status: 'error', on: false, error: e.forUser ? e.message : 'Couldn’t load the slip reader. It needs an internet connection the first time you scan; try again when you’re online.' });
+    }
+    scan.done++;
+    if (scan.items.includes(item)) { slipShow(item); slipRefresh(item); }
+    slipSummary();
   }
-  const body = $('#slipBody'), err = h('p', { class: 'error', role: 'alert' });
-  const draw = () => {
-    const n = rows.filter((r) => r.on).length;
-    body.replaceChildren(
-      h('div', { class: 'grab' }),
-      h('div', { class: 'between' }, h('h2', null, 'Check your slips'), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => $('#slipSheet').close() }, '✕')),
-      h('p', { class: 'small muted' }, 'Fix anything that was misread and pick categories, then log the ticked ones.'),
-      ...rows.map((row) => slipRow(row, draw)),
-      err,
-      h('button', { class: 'btn btn-primary btn-block', type: 'button', disabled: !n, onclick: () => slipLog(rows, err) }, n ? `Log ${n} ${n === 1 ? 'entry' : 'entries'}` : 'Nothing ticked'));
-  };
-  draw();
+  scan.running = false;
+  slipSummary();
 }
-// Money sent to you (the sender isn't one of your accounts) and slips already logged can't be logged here
-const slipIncoming = (row) => !!(row.read && row.read.from && D.slips.me.length && !D.slips.me.includes(row.read.from));
-const slipBlocked = (row) => row.dup || slipIncoming(row);
-// Applies the keyword rules to the note (and the receiver's name, when it could be read); `first` is the initial read
-function slipRematch(row, first) {
-  const r = slipMatch(`${row.note} ${row.to}`, (isDate(row.date) ? row.date : todayStr()).slice(0, 7));
-  const wasSkipped = !!row.skipBy;
-  row.skipBy = r && r.cat === 'skip' ? r.kw : null;
-  if (row.skipBy) { if (row.auto) row.cat = null; row.auto = false; if (!wasSkipped) row.on = false; return; }
-  if (r && (first || row.auto || !row.cat)) { row.cat = r.cat; row.auto = true; }
-  else if (!r && row.auto) { row.cat = null; row.auto = false; }
+// Turns what was read into the editable fields
+function slipFill(item, d) {
+  const short = d.bank ? d.bank.split(' (')[0] : null;
+  Object.assign(item, {
+    status: 'done', read: d,
+    amount: d.amount ? centsIn(Math.round(d.amount * 100)) : '',
+    date: d.date || todayStr(), dateGuessed: !d.date,
+    note: d.memo || (short ? `${short} slip` : ''),
+    key: d.dedupeKey,
+    check: !d.dedupeKey ? 'No QR or ID, duplicates not checked' : d.dedupeKey.startsWith('TXT:') ? 'Checked by transaction ID' : 'QR read',
+    cat: null, auto: false, remember: false, saveError: null,
+  });
+  slipRematch(item, true);
+  item.on = !!d.amount && !slipDup(item) && !item.skipBy;
 }
-function slipRow(row, redraw) {
-  const month = (isDate(row.date) ? row.date : todayStr()).slice(0, 7), cats = planFor(month).cats, blocked = slipBlocked(row);
-  const cat = h('select', { 'aria-label': 'Category', disabled: blocked, onchange: (e) => { row.cat = e.target.value || null; row.auto = false; redraw(); } },
-    h('option', { value: '' }, 'Pick a category'), cats.map((c) => h('option', { value: c.id, selected: c.id === row.cat }, c.name)));
-  const field = (label, key, attrs) => h('label', { class: 'field' }, label, h('input', { ...attrs, value: row[key], disabled: blocked, onchange: (e) => {
-    row[key] = e.target.value.trim();
-    if (key === 'note' || key === 'date') { slipRematch(row); redraw(); }
+// Already saved, or the same slip earlier in this list
+function slipDup(item) {
+  if (!item.key) return null;
+  if (slipSaved(item.key)) return 'Already added: this slip was saved before.';
+  const first = scan.items.find((i) => i.status === 'done' && i.key === item.key);
+  return first && first !== item ? 'Picked twice: the same slip is already in this list.' : null;
+}
+// Keyword rules: the note first, then any word printed on the slip (exact matches only, since it's raw OCR text)
+function slipRematch(item, first) {
+  const month = slipMonth(item);
+  const r = slipMatch(item.note, month) || slipMatch(item.read.text, month, true);
+  const wasSkipped = !!item.skipBy;
+  item.skipBy = r && r.cat === 'skip' ? r.kw : null;
+  if (item.skipBy) { if (item.auto) item.cat = null; item.auto = false; if (!wasSkipped) item.on = false; return; }
+  if (r && (first || item.auto || !item.cat)) { item.cat = r.cat; item.auto = true; }
+  else if (!r && item.auto) { item.cat = null; item.auto = false; }
+}
+// Warns when a slip takes its category over budget, counting the ticked slips above it in this list
+function slipBudgetNote(item) {
+  const amount = parseAmount(item.amount), m = slipMonth(item), c = planFor(m).cats.find((x) => x.id === item.cat);
+  if (!item.on || !amount || !c || !c.budget) return null;
+  const above = scan.items.slice(0, scan.items.indexOf(item))
+    .filter((i) => i.status === 'done' && i.on && i.cat === item.cat && slipMonth(i) === m).reduce((a, i) => a + (parseAmount(i.amount) || 0), 0);
+  const total = sum(txOf(m).filter((t) => t.cat === item.cat)) + above + amount;
+  return total > c.budget ? `This takes ${c.name} to ${moneyW(total)}${above ? ' with the slips above' : ''}, over its ${moneyW(c.budget)} budget for ${monthName(m, 'short')}.` : null;
+}
+
+function slipFrame() {
+  const list = h('div', { class: 'stack' }), progress = h('p', { class: 'small muted', role: 'status' });
+  const err = h('p', { class: 'error', role: 'alert' });
+  const save = h('button', { class: 'btn btn-primary btn-block', type: 'button', onclick: () => slipSave(err) });
+  scan.ui = { list, progress, save, err };
+  $('#slipBody').replaceChildren(
+    h('div', { class: 'grab' }),
+    h('div', { class: 'between' }, h('h2', null, 'Scan slips'), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: slipClose }, '✕')),
+    progress, list, slipFileButton('Add more slips', 'btn-block'), err, save);
+  for (const item of scan.items) slipShow(item);
+}
+// Draws (or redraws) one slip's card in place
+function slipShow(item) {
+  if (!scan.ui) return;
+  const node = slipCard(item);
+  if (item.node && item.node.isConnected) item.node.replaceWith(node); else scan.ui.list.append(node);
+  item.node = node;
+}
+// Redraws the other cards (their duplicate and budget notes depend on each other), except the one being typed in
+function slipRefresh(except) {
+  for (const item of scan.items) if (item !== except && item.status === 'done' && !(item.node && item.node.contains(document.activeElement))) slipShow(item);
+}
+function slipSummary() {
+  if (!scan.ui) return;
+  const ready = scan.items.filter((i) => i.status === 'done' && i.on), total = ready.reduce((a, i) => a + (parseAmount(i.amount) || 0), 0);
+  scan.ui.progress.textContent = slipReading() ? `Reading slip ${Math.min(scan.done + 1, scan.batch)} of ${scan.batch} on this device…${slipWorker ? '' : ' The first scan loads the slip reader (about 8 MB) and takes a few seconds; after that it works offline.'}`
+    : scan.items.length ? 'Check each slip, fix anything that was misread, then save the ticked ones. Nothing leaves your phone.' : 'All done. Add more slips, or close this.';
+  scan.ui.save.disabled = !ready.length;
+  scan.ui.save.textContent = ready.length ? `Save ${ready.length} slip${ready.length === 1 ? '' : 's'} · ${moneyW(total)}` : 'Nothing ticked to save';
+}
+function slipCard(item) {
+  const remove = h('button', { class: 'x-btn', type: 'button', 'aria-label': 'Remove this slip', onclick: () => slipRemove(item) }, '✕');
+  // a file that can't be opened shows a plain grey box instead of a broken-image icon
+  const thumb = h('img', { class: 'slip-thumb', src: item.thumb, alt: '', onerror: (e) => e.target.replaceWith(h('div', { class: 'slip-thumb none' })) });
+  if (item.status !== 'done') {
+    return h('div', { class: 'slip-row' + (item.status === 'error' ? '' : ' off') }, h('div', { class: 'row', style: { alignItems: 'flex-start' } }, thumb,
+      h('div', { class: 'stack', style: { flex: '1', gap: '6px', minWidth: '0' } },
+        h('div', { class: 'between' }, h('b', { class: 'small' }, item.status === 'reading' ? 'Reading…' : item.status === 'queued' ? 'Waiting to be read' : 'Couldn’t read this slip'), remove),
+        item.status === 'error' ? h('p', { class: 'tiny warn' }, item.error) : null)));
+  }
+  const month = slipMonth(item), cats = planFor(month).cats;
+  const changed = (refresh) => { slipSummary(); slipShow(item); if (refresh) slipRefresh(item); };
+  const field = (label, key, attrs) => h('label', { class: 'field' }, label, h('input', { ...attrs, value: item[key], onchange: (e) => {
+    item[key] = e.target.value.trim();
+    if (key === 'date') item.dateGuessed = false;
+    if (key === 'note' || key === 'date') slipRematch(item);
+    if (key === 'amount' && parseAmount(item.amount) && !item.read.amount && !slipDup(item) && !item.skipBy) item.on = true;
+    changed(true);
   } }));
-  const why = [];
-  if (row.unread) why.push('Couldn’t read this slip. Fill it in or leave it out.');
-  else if (row.notScb) why.push('This doesn’t look like an SCB payment or transfer slip. Check it, or leave it out.');
-  else if (!row.read.amount || !row.read.date) why.push(`Couldn’t read the ${!row.read.amount ? 'amount' : 'date'}. Fill it in to log this slip.`);
-  if (row.dup) why.push('Already logged.');
-  else if (slipIncoming(row)) why.push(h('span', null, `Money sent to you (from xxx-xxx${row.read.from}): not logged here. `,
-    h('button', { class: 'link-btn', type: 'button', onclick: () => { D.slips.me.push(row.read.from); persist(); row.on = !row.unread && !row.notScb && !row.skipBy; redraw(); } }, 'It’s my account')));
-  if (row.skipBy && !blocked) why.push(`Left out by the keyword “${row.skipBy}” (Don’t log). Tick it to log it anyway.`);
-  return h('div', { class: 'slip-row ' + (row.on ? '' : 'off') },
-    h('div', { class: 'row', style: { alignItems: 'flex-start' } },
-      h('img', { class: 'slip-thumb', src: row.thumb, alt: 'Slip' }),
+  const cat = h('select', { 'aria-label': 'Category', onchange: (e) => { item.cat = e.target.value || null; item.auto = false; changed(true); } },
+    h('option', { value: '' }, 'No category'), cats.map((c) => h('option', { value: c.id, selected: c.id === item.cat }, c.name)));
+  const notes = [];
+  if (!item.read.amount) notes.push('Couldn’t read the amount. Type it in.');
+  if (item.dateGuessed) notes.push('Couldn’t read the date, so today’s date is filled in. Check it.');
+  const dup = slipDup(item);
+  if (dup) notes.push(dup);
+  if (item.skipBy) notes.push(`Left out by the keyword “${item.skipBy}” (Don’t log). Tick Save to add it anyway.`);
+  const budget = slipBudgetNote(item);
+  if (budget) notes.push(budget);
+  if (item.saveError) notes.push(item.saveError);
+  return h('div', { class: 'slip-row' + (item.on ? '' : ' off') },
+    h('div', { class: 'row', style: { alignItems: 'flex-start' } }, thumb,
       h('div', { class: 'stack', style: { flex: '1', gap: '8px', minWidth: '0' } },
-        h('label', { class: 'row small', style: { fontWeight: '600' } },
-          h('input', { type: 'checkbox', checked: row.on, disabled: blocked, style: { width: '20px', minHeight: '20px' }, onchange: (e) => { row.on = e.target.checked; redraw(); } }),
-          blocked ? 'Not logged' : 'Log this'),
-        h('div', { class: 'slip-grid' }, field('Amount', 'amount', { inputmode: 'decimal' }), field('Date', 'date', { type: 'date' })),
+        h('div', { class: 'between' },
+          h('label', { class: 'row small', style: { fontWeight: '600' } },
+            h('input', { type: 'checkbox', checked: item.on, style: { width: '20px', minHeight: '20px' }, onchange: (e) => { item.on = e.target.checked; changed(true); } }), 'Save'),
+          remove),
+        h('p', { class: 'tiny muted' }, `${item.read.bank || 'Bank not recognised'} · ${item.check}`),
+        h('div', { class: 'slip-grid' }, field('Amount', 'amount', { inputmode: 'decimal' }), field('Date', 'date', { type: 'date', max: todayStr() })),
         field('Note', 'note', { maxlength: '80' }),
         cat,
-        row.cat && !row.auto && row.note && !blocked ? h('label', { class: 'row tiny muted' },
-          h('input', { type: 'checkbox', checked: row.remember, style: { width: '18px', minHeight: '18px' }, onchange: (e) => { row.remember = e.target.checked; } }),
-          `Always put “${row.note}” in ${(cats.find((c) => c.id === row.cat) || {}).name}`) : null,
-        ...why.map((w) => h('p', { class: 'tiny warn' }, w)))));
+        item.cat && !item.auto && item.note ? h('label', { class: 'row tiny muted' },
+          h('input', { type: 'checkbox', checked: item.remember, style: { width: '18px', minHeight: '18px' }, onchange: (e) => { item.remember = e.target.checked; } }),
+          `Always put “${item.note}” in ${(cats.find((c) => c.id === item.cat) || {}).name}`) : null,
+        ...notes.map((w) => h('p', { class: 'tiny warn' }, w)))));
 }
-function slipLog(rows, err) {
-  const pick = rows.filter((r) => r.on && !slipBlocked(r));
-  for (const row of pick) {
-    const c = parseAmount(row.amount);
-    if (!c) return showError(err, `Enter the amount for “${row.note || 'a slip'}”.`);
-    if (!isDate(row.date)) return showError(err, `Pick the date for “${row.note || 'a slip'}”.`);
-    if (!row.cat) return showError(err, `Pick a category for “${row.note || 'a slip'}”.`);
-  }
-  const added = pick.map((row, i) => {
-    const t = { id: uid('t'), date: row.date, note: row.note, cat: row.cat, amount: parseAmount(row.amount), created: Date.now() + i };
+function slipRemove(item) {
+  scan.items = scan.items.filter((i) => i !== item);
+  URL.revokeObjectURL(item.thumb);
+  if (item.node) item.node.remove();
+  slipRefresh(); slipSummary();
+}
+// Saves the ticked slips one by one; each saved slip leaves the list, any that fail stay with the reason
+function slipSave(err) {
+  err.textContent = '';
+  const added = [], today = todayStr();
+  for (const item of scan.items.filter((i) => i.status === 'done' && i.on)) {
+    const amount = parseAmount(item.amount);
+    item.saveError = !amount ? 'Not saved: enter an amount over 0.' : !isDate(item.date) || item.date > today ? 'Not saved: pick a date, not in the future.'
+      : item.key && slipSaved(item.key) ? 'This slip has already been added.' : null;
+    if (item.saveError) { if (item.key && slipSaved(item.key)) item.on = false; continue; }
+    const t = { id: uid('t'), date: item.date, note: item.note, cat: item.cat, amount, created: Date.now() + added.length };
     const m = t.date.slice(0, 7);
-    D.tx[m] = txOf(m).filter((x) => !(x.zero && x.date === t.date)).concat(t);
-    if (row.ref) D.slips.refs[row.ref] = t.id;
-    if (row.remember && !slipRules().some((r) => slipNorm(r.kw) === slipNorm(row.note))) slipRules().push({ kw: row.note, cat: row.cat });
-    return t;
-  });
-  // the first time, learn your account from the slips you log, so money sent to you can be told apart
-  if (!D.slips.me.length) {
-    const counts = {};
-    for (const row of pick) if (row.read && row.read.from) counts[row.read.from] = (counts[row.read.from] || 0) + 1;
-    const top = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0];
-    if (top) D.slips.me.push(top);
+    D.tx[m] = txOf(m).filter((x) => !(x.zero && x.date === t.date)).concat(t);  // a real purchase replaces a Zero Day
+    if (item.key) D.slips.refs[item.key] = t.id;
+    if (item.remember && item.cat && !slipRules().some((r) => slipNorm(r.kw) === slipNorm(item.note))) slipRules().push({ kw: item.note, cat: item.cat });
+    added.push(t);
+    item.saved = true;
   }
-  for (const row of rows) URL.revokeObjectURL(row.thumb);
-  $('#slipSheet').close();
-  commit();
-  toast(`Logged ${added.length} ${added.length === 1 ? 'entry' : 'entries'} from slips`, () => undoTx(added, []));
+  for (const item of scan.items.filter((i) => i.saved)) { URL.revokeObjectURL(item.thumb); if (item.node) item.node.remove(); }
+  scan.items = scan.items.filter((i) => !i.saved);
+  const failed = scan.items.filter((i) => i.saveError).length;
+  if (added.length) {
+    commit();
+    // one message, so its Undo isn't replaced by the note about the ones that failed
+    toast(`Saved ${added.length} slip${added.length === 1 ? '' : 's'} · ${moneyW(sum(added))}${failed ? `; ${failed} not saved` : ''}`, () => undoTx(added, []));
+  }
+  if (!scan.items.length && !slipReading()) { slipReset(); $('#slipSheet').close(); return; }
+  slipRefresh(); slipSummary();
+  if (failed) {
+    err.textContent = `${failed} slip${failed === 1 ? ' wasn’t' : 's weren’t'} saved; see the reason on ${failed === 1 ? 'it' : 'each'}.`;
+    if (!added.length) showError(err, err.textContent);
+  }
 }
-function slipPick() {
-  const input = h('input', { type: 'file', accept: 'image/*', multiple: true, onchange: () => slipImport(input.files) });
-  input.click();
+// Closing throws away the slips not saved yet, so ask first if there are any
+async function slipClose() {
+  const unsaved = scan.items.filter((i) => i.status === 'done' || i.status === 'queued' || i.status === 'reading').length;
+  if (unsaved) {
+    $('#slipSheet').close();
+    if (!(await askConfirm(`Close without saving ${unsaved} slip${unsaved === 1 ? '' : 's'}? They’re not kept.`, 'Close'))) { $('#slipSheet').showModal(); return; }
+  }
+  slipReset();
+  if ($('#slipSheet').open) $('#slipSheet').close();
+}
+function slipReset() {
+  for (const item of scan.items) URL.revokeObjectURL(item.thumb);
+  scan.items = []; scan.ui = null; scan.batch = 0; scan.done = 0;
 }
 // Slips shared from the gallery wait in the service worker's cache (see sw.js)
 async function slipShared() {
@@ -938,13 +1021,13 @@ async function slipShared() {
     const cache = await caches.open('pocket-budget-shared'), keys = await cache.keys();
     const files = await Promise.all(keys.map(async (k, i) => { const b = await (await cache.match(k)).blob(); return new File([b], `slip-${i}`, { type: b.type || 'image/jpeg' }); }));
     await Promise.all(keys.map((k) => cache.delete(k)));
-    if (files.length) slipImport(files);
+    if (files.length) slipAdd(files);
   } catch { /* nothing shared */ }
 }
-// Settings section: keyword rules, a box to try them, and your account
+// Settings section: keyword rules and a box to try them
 function slipSettings() {
   const out = [h('div', { class: 'section-label' }, 'Slip keywords'),
-    h('p', { class: 'small muted' }, 'When a slip’s note contains a keyword, its entry goes in that category. Capitals, spaces and dashes don’t matter, so “7-11” also matches “7 11”. The first match wins. Use “Don’t log” for slips that aren’t spending, like TrueMoney top-ups or moving money to your savings.')];
+    h('p', { class: 'small muted' }, 'When a slip’s note contains a keyword (or, if the note has none, a word printed on the slip, like 7-ELEVEN), its entry goes in that category. Capitals, spaces and dashes don’t matter, so “7-11” also matches “7 11”. The first match wins. Use “Don’t log” for slips that aren’t spending, like TrueMoney top-ups or moving money to your savings.')];
   const cats = planFor(S.month).cats, rules = slipRules();
   const save = () => { persist(); try_.dispatchEvent(new Event('input')); };
   out.push(...rules.map((r, i) => h('div', { class: 'fixed-line' },
@@ -962,11 +1045,6 @@ function slipSettings() {
     result.className = 'small ' + (r ? 'good' : 'muted');
   } });
   out.push(try_, result);
-  if (D.slips.me.length) {
-    out.push(h('p', { class: 'tiny muted' }, `Slips from your account${D.slips.me.length > 1 ? 's' : ''} are logged; slips of money sent to you are left out.`));
-    out.push(...D.slips.me.map((acct, i) => h('div', { class: 'between tiny' }, h('span', { class: 'num' }, `xxx-xxx${acct}`),
-      h('button', { class: 'link-btn', type: 'button', onclick: () => { D.slips.me.splice(i, 1); persist(); openSettings(); } }, 'Forget'))));
-  }
   return out;
 }
 
@@ -1002,7 +1080,7 @@ function statusOf(spent, budget) {
 /* ---------- Home */
 function viewHome() {
   const m = S.month, p = planFor(m), list = txOf(m);
-  const spent = sum(list), budget = p.variable, left = budget - spent;
+  const spent = sum(list), budget = budgetOf(m, p), left = budget - spent;
   const isNow = m === thisMonth(), n = daysIn(m);
   const dayNum = isNow ? Number(todayStr().slice(8)) : m < thisMonth() ? n : 0;
   const showCat = (id) => { S.tab = 'activity'; S.filter = id; render(); };
@@ -1199,12 +1277,13 @@ function viewWallet() {
 // Income, fixed costs, spending budget and what's left to save; just the budget when cash isn't set up
 function planRows(p, m) {
   const inc = income(m);
-  if (inc === null) return [h('span', null, 'Spending budget'), h('b', null, moneyW(p.variable))];
-  const save = inc - fixedTotal(p) - p.variable;
+  const bud = budgetOf(m, p);
+  if (inc === null) return [h('span', null, 'Spending budget'), h('b', null, moneyW(bud))];
+  const save = inc - fixedTotal(p) - bud;
   return [
     h('span', null, 'Income (A + B)'), h('b', null, moneyW(inc)),
     h('span', null, 'Fixed costs'), h('b', null, '−' + moneyW(fixedTotal(p))),
-    h('span', null, 'Spending budget'), h('b', null, '−' + moneyW(p.variable)),
+    h('span', null, 'Spending budget'), h('b', null, '−' + moneyW(bud)),
     h('span', { class: 'total' }, 'Left to save'), h('b', { class: 'total ' + (save < 0 ? 'bad' : 'good') }, moneyW(save)),
   ];
 }
@@ -1218,7 +1297,7 @@ function viewStats() {
     h('div', { class: 'kv' },
       ...planRows(p, m),
       h('span', null, 'Spent so far'), h('b', null, moneyW(spent)),
-      h('span', null, 'Budget left'), h('b', { class: spent > p.variable ? 'bad' : '' }, moneyW(p.variable - spent)))));
+      h('span', null, 'Budget left'), h('b', { class: spent > budgetOf(m, p) ? 'bad' : '' }, moneyW(budgetOf(m, p) - spent)))));
 
   // Where it went
   const parts = p.cats.map((c) => ({ name: c.name, col: colorOf(c.color), v: Math.max(0, byCat[c.id] || 0) })).filter((x) => x.v > 0);
@@ -1250,7 +1329,7 @@ function viewStats() {
     h('div', { class: 'list' }, p.cats.map((c) => {
       const sp = byCat[c.id] || 0, st = statusOf(sp, c.budget);
       const pct = c.budget ? Math.min(100, (sp / c.budget) * 100) : sp ? 100 : 0;
-      const share = p.variable ? (c.budget / p.variable) * 100 : 0, real = p.variable ? (sp / p.variable) * 100 : 0;
+      const bud = budgetOf(m, p), share = bud ? (c.budget / bud) * 100 : 0, real = bud ? (sp / bud) * 100 : 0;
       return h('div', { class: 'line-item', style: { '--c': colorOf(c.color), cursor: 'default' } },
         h('div', { class: 'top-line' }, h('span', { class: 'dot' }), h('span', { class: 'name' }, c.name), h('span', { class: 'num small' }, `${moneyW(sp)} / ${moneyW(c.budget)}`)),
         h('div', { class: 'bar' }, h('i', { class: st, style: { width: pct + '%' } })),
@@ -1324,7 +1403,7 @@ function openTx(t) {
       h('span', { class: 'spacer' }),
       h('button', { class: 'btn btn-primary', type: 'submit', style: { minWidth: '140px' } }, 'Save')),
     t ? null : h('button', { class: 'btn btn-block zero-btn', type: 'button', onclick: () => logZero(date.value) }, icon('zero', 'ico-sm'), 'Spent nothing today? Log a Zero Day'),
-    t ? null : h('button', { class: 'btn btn-block', type: 'button', onclick: slipPick }, 'Add from SCB slips…'));
+    t ? null : slipFileButton('Add from bank slips…', 'btn-block'));
   f.onsubmit = (e) => {
     e.preventDefault();
     const c = parseAmount(amount.value);
@@ -1384,9 +1463,18 @@ function openPlan() {
   const body = $('#planBody');
   let openPicker = null;
   const draw = () => {
-    const assigned = catsTotal(draft), diff = draft.variable - assigned;
+    const assigned = catsTotal(draft), diff = budgetOf(m, draft) - assigned;
     const variable = h('input', { id: 'planVariable', inputmode: 'decimal', value: centsIn(draft.variable), 'aria-label': 'Monthly spending budget' });
     variable.addEventListener('change', () => { const c = parseAmount(variable.value); if (c !== null) draft.variable = c; else variable.value = centsIn(draft.variable); draw(); });
+    const canAuto = !!(D.cash.A || D.cash.B);
+    const mode = h('div', { class: 'seg' }, [['auto', 'Automatic'], ['own', 'Set my own']].map(([k, l]) => h('button', {
+      type: 'button', 'aria-pressed': String((draft.auto ? 'auto' : 'own') === k), disabled: k === 'auto' && !canAuto,
+      onclick: () => { draft.auto = k === 'auto'; if (!draft.auto && !draft.variable) draft.variable = autoBudget(m); draw(); },
+    }, l)));
+    const budgetBox = draft.auto
+      ? h('p', { class: 'small muted' }, h('b', { style: { color: 'var(--ink)' } }, `${moneyW(autoBudget(m))} in ${monthName(m, 'short')}`),
+        ` = A ${moneyW(D.cash.A || 0)} + B ${moneyW(D.cash.B || 0)} × ${daysIn(m)} days ÷ 7. It follows the length of each month and your A and B amounts.`)
+      : h('div', { class: 'stack', style: { gap: '6px' } }, variable, canAuto ? null : h('p', { class: 'tiny muted' }, 'Add your A and B amounts in Settings to have it worked out for you.'));
     const cats = draft.cats.map((c, i) => {
       const name = h('input', { id: 'catName-' + c.id, value: c.name, maxlength: '24', 'aria-label': 'Category name' });
       name.addEventListener('change', () => { c.name = name.value.trim() || c.name; });
@@ -1414,7 +1502,7 @@ function openPlan() {
       h('div', { class: 'grab' }),
       h('div', { class: 'between' }, h('h2', null, `Plan from ${monthName(m)}`), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => $('#planSheet').close() }, '✕')),
       h('p', { class: 'small muted' }, 'Changes apply to this month and carry into the following months. Earlier months keep their own plan.'),
-      h('label', { class: 'field' }, 'Monthly spending budget', variable),
+      h('div', { class: 'section-label' }, 'Monthly spending budget'), mode, budgetBox,
       h('div', { class: 'section-label' }, 'Categories'),
       ...cats,
       h('button', { class: 'btn btn-sm', type: 'button', onclick: () => { const used = new Set(draft.cats.map((c) => c.color)); draft.cats.push({ id: uid('c'), name: 'New category', type: 'want', budget: 0, icon: 'gift', color: Object.keys(COLORS).find((k) => !used.has(k)) || 'teal' }); draw(); } }, '+ Add category'),
@@ -1515,11 +1603,11 @@ function openSettings() {
 function openSetup() {
   const f = $('#setupForm');
   const cur = h('input', { maxlength: '3', autocapitalize: 'characters', placeholder: 'e.g. USD, THB, EUR' });
-  const budget = h('input', { inputmode: 'decimal', placeholder: '0' });
+  const budget = h('input', { inputmode: 'decimal', placeholder: 'Blank: work it out from A and B' });
   const cash = cashFields();
   const err = h('p', { class: 'error', role: 'alert' });
-  const finish = (variable) => {
-    if (!Object.keys(D.plans).length) D.plans[thisMonth()] = { ...clone(DEFAULT_PLAN), variable };
+  const finish = (variable, auto) => {
+    if (!Object.keys(D.plans).length) D.plans[thisMonth()] = { ...clone(DEFAULT_PLAN), variable, auto };
     D.settings.setupDone = true;
     $('#setupSheet').close();
   };
@@ -1533,7 +1621,7 @@ function openSetup() {
     ...cash.fields,
     err,
     h('button', { class: 'btn btn-primary btn-block', type: 'submit' }, 'Start'),
-    h('button', { class: 'btn btn-block', type: 'button', onclick: () => { finish(0); commit(); } }, 'Skip for now'));
+    h('button', { class: 'btn btn-block', type: 'button', onclick: () => { finish(0, false); commit(); } }, 'Skip for now'));
   f.onsubmit = (e) => {
     e.preventDefault();
     const code = cur.value.trim().toUpperCase(), v = budget.value.trim() === '' ? 0 : parseAmount(budget.value), next = cash.read();
@@ -1542,7 +1630,7 @@ function openSetup() {
     if (typeof next === 'string') return showError(err, next);
     D.settings.currency = code; setCurrency(code);
     if (next) D.cash = next;
-    finish(v); commit(); toast('All set');
+    finish(v, !budget.value.trim() && !!next && !!(next.A || next.B)); commit(); toast('All set');
   };
   $('#setupSheet').showModal();
 }
@@ -1597,12 +1685,13 @@ $('#nextMonth').addEventListener('click', () => { S.month = shiftMonth(S.month, 
 $('#monthLabel').addEventListener('click', () => { S.month = thisMonth(); render(); });
 for (const d of document.querySelectorAll('dialog')) {
   d.addEventListener('click', (e) => {
-    if (e.target !== d || d.id === 'setupSheet') return;
+    if (e.target !== d || d.id === 'setupSheet' || d.id === 'slipSheet') return;
     const r = d.getBoundingClientRect();
     if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) d.id === 'confirmSheet' ? $('#confirmNo').click() : d.close();
   });
 }
 $('#setupSheet').addEventListener('cancel', (e) => e.preventDefault());
+$('#slipSheet').addEventListener('cancel', (e) => { e.preventDefault(); slipClose(); });
 // "Today" always comes from the phone's clock. If the date changes while the app is open (past midnight, or the
 // phone's date is corrected), follow it: move on to the new month if that one was showing, then redraw.
 let shownDay = todayStr();

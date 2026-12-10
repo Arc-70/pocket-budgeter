@@ -1,10 +1,10 @@
 // Keeps Pocket Budget working offline. Bump VERSION when you change any file.
-const VERSION = 'pocket-budget-v10';
+const VERSION = 'pocket-budget-v12';
 // The slip reader in vendor/ is big and rarely changes, so it has its own cache that survives app updates. Bump when vendor/ changes.
-const VENDOR = 'pocket-budget-vendor-1';
+const VENDOR = 'pocket-budget-vendor-2';
 // Slips shared to the app from the gallery wait here until the page picks them up
 const SHARED = 'pocket-budget-shared';
-const FILES = ['./', './index.html', './manifest.webmanifest', './icon.svg', './icon-180.png', './icon-192.png', './icon-512.png'];
+const FILES = ['./', './index.html', './slip-logic.js', './manifest.webmanifest', './icon.svg', './icon-180.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
