@@ -6,6 +6,8 @@ Your data is saved on the device you use it on and never leaves it unless you sa
 **What's inside**
 
 - **Spending pool:** how much you can spend right now (see below).
+- **Monthly budget:** worked out from your payments, **A + B × days in the month ÷ 7** (the same daily rate as the spending pool),
+  so it follows the length of each month. In **Edit plan** you can switch to **Set my own** and type an amount instead.
 - **Monthly plan:** a spending budget split into Need/Want categories, plus fixed costs (rent, phone…) you tick off as paid.
   A plan carries into the following months until you change it; earlier months keep their own plan.
 - **Quick logging:** spending, refunds and Zero Days (days you spent nothing). After adding, editing or deleting an entry,
@@ -14,7 +16,8 @@ Your data is saved on the device you use it on and never leaves it unless you sa
 - **Stats:** where it went, needs vs wants, budget vs actual, and your running daily average against your target.
 - Dark, light or automatic theme.
 
-On first open the app asks for your currency, your monthly spending budget and, optionally, your cash amounts.
+On first open the app asks for your currency, your cash amounts (optional) and a monthly spending budget
+(leave it blank to have it worked out from A and B).
 It starts you with four empty categories (Groceries, Transport, Eating out, Other) that you can rename, delete or add to under **Edit plan**.
 
 ## How cash works
